@@ -14,17 +14,21 @@
 # - Streamlit キャッシュは使わない
 # - URL入力タブの生成結果は session_state で保持
 # - ダウンロード用ファイル名を安全化
-# - 文言を少し調整
+# - 日本語フォントを実際に日本語が描けるか検証してから採用（文字化け対策）
+# - タイトル行数に応じてタイル高さを可変にし、折り返しバグを修正（間延び対策）
 #
 # 起動:
 #   streamlit run app.py
 
 from __future__ import annotations
 
+import glob
 import io
 import json
 import re
 from datetime import date
+from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
@@ -87,58 +91,150 @@ CHANNEL_THEMES = {
     },
 }
 
-# 画像サイズ
+# =========================
+# レイアウト定数
+# =========================
 IMAGE_W = 1200
-HEADER_H = 150
-FOOTER_H = 36
 OUTER_PAD_X = 36
-OUTER_PAD_Y = 28
-GRID_GAP = 22
+GRID_GAP = 14  # 元は22。間延びの一因だったので詰めた
 
 COLS = 3
 ROWS = 3
 
+# ヘッダー（画像上端からの絶対座標）
+HEADER_TITLE_Y = 26
+HEADER_SUB_Y = 70
+HEADER_RULE_Y = 104
+BODY_TOP_Y = 132  # 罫線からタイル上端まで28px
+FOOTER_H = 42  # 本文下端〜画像下端（フッター文字含む）
+
+# タイル
 TILE_W = (IMAGE_W - OUTER_PAD_X * 2 - GRID_GAP * (COLS - 1)) // COLS
 THUMB_RATIO = 16 / 9
 THUMB_H = int(TILE_W / THUMB_RATIO)
-TEXT_AREA_H = 96
-TILE_H = THUMB_H + TEXT_AREA_H
+CARD_RADIUS = 18
+
+# テキスト領域（高さは固定せず、行数から積み上げる）
+TEXT_PAD_X = 14
+TEXT_PAD_TOP = 10
+TEXT_PAD_BOTTOM = 12
+TITLE_LINE_H = 24
+TITLE_MAX_LINES = 2
+CHANNEL_GAP = 4
+CHANNEL_LINE_H = 20
+
+
+def text_area_h(title_line_count: int) -> int:
+    """タイトル行数から、そのタイルのテキスト領域の高さを求める"""
+    n = max(1, min(title_line_count, TITLE_MAX_LINES))
+    return (
+        TEXT_PAD_TOP
+        + n * TITLE_LINE_H
+        + CHANNEL_GAP
+        + CHANNEL_LINE_H
+        + TEXT_PAD_BOTTOM
+    )
+
 
 # URL入力タブ用（サムネだけ）
-THUMB_ONLY_HEADER_H = 130
-THUMB_ONLY_FOOTER_H = 30
+THUMB_ONLY_TITLE_Y = 26
+THUMB_ONLY_SUB_Y = 66
+THUMB_ONLY_RULE_Y = 98
+THUMB_ONLY_BODY_TOP_Y = 124
 THUMB_ONLY_TILE_H = THUMB_H
 THUMB_ONLY_IMAGE_H = (
-    OUTER_PAD_Y * 2
-    + THUMB_ONLY_HEADER_H
+    THUMB_ONLY_BODY_TOP_Y
     + ROWS * THUMB_ONLY_TILE_H
     + (ROWS - 1) * GRID_GAP
-    + THUMB_ONLY_FOOTER_H
+    + FOOTER_H
 )
 
 
 # =========================
 # フォント
 # =========================
-def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = [
-        "/usr/share/fonts/opentype/ipaexfont-gothic/ipaexg.ttf",
-        "/usr/share/fonts/truetype/ipaexg.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJKJP-Regular.otf",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "C:/Windows/Fonts/msgothic.ttc",
-        "C:/Windows/Fonts/meiryo.ttc",
-        "C:/Windows/Fonts/YuGothM.ttc",
-    ]
-    for path in candidates:
+APP_DIR = Path(__file__).resolve().parent
+
+FONT_CANDIDATES: list[Path] = [
+    # 1) リポジトリ同梱（最優先。環境に依存しないので確実）
+    APP_DIR / "fonts" / "NotoSansJP-Regular.ttf",
+    APP_DIR / "fonts" / "ipaexg.ttf",
+    # 2) Linux（Streamlit Community Cloud / Debian）
+    Path("/usr/share/fonts/truetype/fonts-japanese-gothic.ttf"),
+    Path("/usr/share/fonts/opentype/ipafont-gothic/ipagp.ttf"),
+    Path("/usr/share/fonts/opentype/ipaexfont-gothic/ipaexg.ttf"),
+    Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+    Path("/usr/share/fonts/opentype/noto/NotoSansCJKjp-Regular.otf"),
+    Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+    # 3) macOS
+    Path("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"),
+    Path("/System/Library/Fonts/Hiragino Sans.ttc"),
+    # 4) Windows
+    Path("C:/Windows/Fonts/YuGothM.ttc"),
+    Path("C:/Windows/Fonts/meiryo.ttc"),
+    Path("C:/Windows/Fonts/msgothic.ttc"),
+]
+
+
+def _supports_japanese(font) -> bool:
+    """「あ」が .notdef(□) に落ちていないかを判定する。
+
+    ほぼ全フォントで未定義の私用領域文字と描画結果を比較し、
+    同一なら「あ」も □ にフォールバックしていると判断する。
+    """
+    try:
+        ja = font.getmask("あ")
+        missing = font.getmask("\ue000")
+        if ja.size != missing.size:
+            return True
+        return bytes(ja) != bytes(missing)
+    except Exception:
+        return False
+
+
+def _find_japanese_font_path() -> Optional[str]:
+    for path in FONT_CANDIDATES:
+        if not path.exists():
+            continue
         try:
-            return ImageFont.truetype(path, size=size)
+            probe = ImageFont.truetype(str(path), size=24)
         except Exception:
             continue
-    return ImageFont.load_default()
+        if _supports_japanese(probe):
+            return str(path)
+
+    # 候補が全滅した場合の総なめ
+    patterns = [
+        str(APP_DIR / "fonts" / "*.tt[fc]"),
+        str(APP_DIR / "fonts" / "*.otf"),
+        "/usr/share/fonts/**/*Noto*CJK*",
+        "/usr/share/fonts/**/*ipa*",
+    ]
+    for pattern in patterns:
+        for found in glob.glob(pattern, recursive=True):
+            try:
+                probe = ImageFont.truetype(found, size=24)
+            except Exception:
+                continue
+            if _supports_japanese(probe):
+                return found
+    return None
+
+
+JP_FONT_PATH = _find_japanese_font_path()
+
+
+@lru_cache(maxsize=32)
+def load_font(size: int):
+    if JP_FONT_PATH:
+        try:
+            return ImageFont.truetype(JP_FONT_PATH, size=size)
+        except Exception:
+            pass
+    try:
+        return ImageFont.load_default(size=size)  # Pillow >= 10.1
+    except TypeError:
+        return ImageFont.load_default()
 
 
 FONT_HEADER = load_font(34)
@@ -351,55 +447,78 @@ def make_placeholder_thumb(video_id: str, width: int, height: int, theme: dict) 
 # =========================
 # テキスト描画
 # =========================
-def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int, max_lines: int) -> list[str]:
-    chars = list(text)
-    lines = []
+def _text_width(draw: ImageDraw.ImageDraw, text: str, font) -> float:
+    return draw.textlength(text, font=font)
+
+
+def _ellipsize(draw: ImageDraw.ImageDraw, line: str, font, max_width: int) -> str:
+    if _text_width(draw, line + "…", font) <= max_width:
+        return line + "…"
+    while line:
+        line = line[:-1]
+        if _text_width(draw, line + "…", font) <= max_width:
+            return line + "…"
+    return "…"
+
+
+def wrap_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font,
+    max_width: int,
+    max_lines: int,
+) -> list[str]:
+    text = " ".join(str(text).split())
+    lines: list[str] = []
     current = ""
+    truncated = False
 
-    for ch in chars:
+    for ch in text:
         trial = current + ch
-        bbox = draw.textbbox((0, 0), trial, font=font)
-        width = bbox[2] - bbox[0]
-        if width <= max_width:
+        if _text_width(draw, trial, font) <= max_width:
             current = trial
-        else:
-            if current:
-                lines.append(current)
-            current = ch
-            if len(lines) >= max_lines - 1:
-                break
+            continue
 
-    if current and len(lines) < max_lines:
+        if not current:  # 1文字でも入らない場合は諦めて置く
+            current = ch
+            continue
+
+        lines.append(current)
+        current = ch
+
+        if len(lines) >= max_lines:
+            truncated = True
+            current = ""
+            break
+
+    if current:
         lines.append(current)
 
-    if len(lines) == max_lines and "".join(lines) != text:
-        last = lines[-1]
-        while last:
-            trial = last + "…"
-            bbox = draw.textbbox((0, 0), trial, font=font)
-            width = bbox[2] - bbox[0]
-            if width <= max_width:
-                lines[-1] = trial
-                break
-            last = last[:-1]
-        if not last:
-            lines[-1] = "…"
+    if truncated and lines:
+        lines[-1] = _ellipsize(draw, lines[-1], font, max_width)
 
-    return lines
+    return lines or [""]
 
 
 # =========================
 # 履歴ベース画像生成
 # =========================
-def draw_tile(base_img: Image.Image, row: pd.Series, x: int, y: int, theme: dict):
+def draw_tile(
+    base_img: Image.Image,
+    row: pd.Series,
+    x: int,
+    y: int,
+    tile_h: int,
+    title_lines: list[str],
+    title_slot_lines: int,
+    theme: dict,
+):
     draw = ImageDraw.Draw(base_img)
 
     draw.rounded_rectangle(
-        (x, y, x + TILE_W, y + TILE_H),
-        radius=18,
+        (x, y, x + TILE_W, y + tile_h),
+        radius=CARD_RADIUS,
         fill=theme["card_bg"],
-        outline=theme["card_border"],
-        width=1,
     )
 
     thumb = fetch_thumbnail(row["thumbnail_url"])
@@ -412,67 +531,88 @@ def draw_tile(base_img: Image.Image, row: pd.Series, x: int, y: int, theme: dict
 
     text_y = y + THUMB_H
     draw.rounded_rectangle(
-        (x, text_y, x + TILE_W, y + TILE_H),
-        radius=18,
+        (x, text_y, x + TILE_W, y + tile_h),
+        radius=CARD_RADIUS,
         fill=theme["text_bg"],
-        outline=None,
     )
-    draw.rectangle((x, text_y, x + TILE_W, text_y + 20), fill=theme["text_bg"])
+    draw.rectangle((x, text_y, x + TILE_W, text_y + CARD_RADIUS), fill=theme["text_bg"])
 
-    pad_x = 14
-    title_max_w = TILE_W - pad_x * 2
-
-    title = str(row["title"])
-    channel_name = str(row["channel_name"])
-
-    title_lines = wrap_text(draw, title, FONT_TITLE, title_max_w, max_lines=2)
-
-    current_y = text_y + 12
+    current_y = text_y + TEXT_PAD_TOP
     for line in title_lines:
-        draw.text((x + pad_x, current_y), line, fill=theme["text_color"], font=FONT_TITLE)
-        current_y += 24
+        draw.text((x + TEXT_PAD_X, current_y), line, fill=theme["text_color"], font=FONT_TITLE)
+        current_y += TITLE_LINE_H
 
-    channel_text = f"by {channel_name}"
-    channel_lines = wrap_text(draw, channel_text, FONT_CHANNEL, title_max_w, max_lines=1)
-    draw.text((x + pad_x, y + TILE_H - 28), channel_lines[0], fill=theme["subtext_color"], font=FONT_CHANNEL)
+    # 同じ行のタイル同士でチャンネル名の高さを揃える
+    channel_y = text_y + TEXT_PAD_TOP + title_slot_lines * TITLE_LINE_H + CHANNEL_GAP
+    channel_line = wrap_text(
+        draw, f"by {row['channel_name']}", FONT_CHANNEL,
+        TILE_W - TEXT_PAD_X * 2, max_lines=1,
+    )[0]
+    draw.text((x + TEXT_PAD_X, channel_y), channel_line, fill=theme["subtext_color"], font=FONT_CHANNEL)
+
+    # 枠線はテキスト背景で消されないよう最後に描く
+    draw.rounded_rectangle(
+        (x, y, x + TILE_W, y + tile_h),
+        radius=CARD_RADIUS,
+        outline=theme["card_border"],
+        width=1,
+    )
 
 
 def generate_tile_image(top_df: pd.DataFrame, image_title: str, subtitle: str, theme: dict) -> Image.Image:
-    body_h = ROWS * TILE_H + (ROWS - 1) * GRID_GAP
-    image_h = OUTER_PAD_Y * 2 + HEADER_H + body_h + FOOTER_H
+    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    title_max_w = TILE_W - TEXT_PAD_X * 2
+
+    # 1) 先に全タイルの折り返しを確定させる
+    wrapped = [
+        wrap_text(probe, str(r["title"]), FONT_TITLE, title_max_w, TITLE_MAX_LINES)
+        for _, r in top_df.iterrows()
+    ]
+
+    # 2) 行ごとに必要なぶんだけ高さを確保する（間延びの解消）
+    slot_lines: list[int] = []
+    row_heights: list[int] = []
+    for r in range(ROWS):
+        cells = wrapped[r * COLS:(r + 1) * COLS]
+        n = max((len(c) for c in cells), default=1)
+        slot_lines.append(n)
+        row_heights.append(THUMB_H + text_area_h(n))
+
+    body_h = sum(row_heights) + GRID_GAP * (ROWS - 1)
+    image_h = BODY_TOP_Y + body_h + FOOTER_H
 
     img = Image.new("RGB", (IMAGE_W, image_h), theme["bg_color"])
     draw = ImageDraw.Draw(img)
 
-    draw.text((OUTER_PAD_X, 28), image_title, fill=theme["text_color"], font=FONT_HEADER)
-    draw.text((OUTER_PAD_X, 74), subtitle, fill=theme["subtext_color"], font=FONT_SUB)
-    draw.line((OUTER_PAD_X, 112, IMAGE_W - OUTER_PAD_X, 112), fill=theme["card_border"], width=2)
+    draw.text((OUTER_PAD_X, HEADER_TITLE_Y), image_title, fill=theme["text_color"], font=FONT_HEADER)
+    draw.text((OUTER_PAD_X, HEADER_SUB_Y), subtitle, fill=theme["subtext_color"], font=FONT_SUB)
+    draw.line(
+        (OUTER_PAD_X, HEADER_RULE_Y, IMAGE_W - OUTER_PAD_X, HEADER_RULE_Y),
+        fill=theme["card_border"], width=2,
+    )
 
-    start_y = OUTER_PAD_Y + HEADER_H
-    for idx, (_, row) in enumerate(top_df.iterrows()):
-        r = idx // COLS
-        c = idx % COLS
-        x = OUTER_PAD_X + c * (TILE_W + GRID_GAP)
-        y = start_y + r * (TILE_H + GRID_GAP)
-        draw_tile(img, row, x, y, theme)
-
-    total_slots = ROWS * COLS
-    for idx in range(len(top_df), total_slots):
-        r = idx // COLS
-        c = idx % COLS
-        x = OUTER_PAD_X + c * (TILE_W + GRID_GAP)
-        y = start_y + r * (TILE_H + GRID_GAP)
-
-        draw.rounded_rectangle(
-            (x, y, x + TILE_W, y + TILE_H),
-            radius=18,
-            fill=theme["bg_color"],
-            outline=theme["card_border"],
-            width=1,
-        )
+    y = BODY_TOP_Y
+    for r in range(ROWS):
+        for c in range(COLS):
+            idx = r * COLS + c
+            x = OUTER_PAD_X + c * (TILE_W + GRID_GAP)
+            if idx < len(top_df):
+                draw_tile(
+                    img, top_df.iloc[idx], x, y,
+                    row_heights[r], wrapped[idx], slot_lines[r], theme,
+                )
+            else:
+                draw.rounded_rectangle(
+                    (x, y, x + TILE_W, y + row_heights[r]),
+                    radius=CARD_RADIUS,
+                    fill=theme["bg_color"],
+                    outline=theme["card_border"],
+                    width=1,
+                )
+        y += row_heights[r] + GRID_GAP
 
     footer = "Generated from Google Takeout watch-history.json / No external YouTube API used"
-    draw.text((OUTER_PAD_X, image_h - 22), footer, fill=theme["subtext_color"], font=FONT_FOOTER)
+    draw.text((OUTER_PAD_X, image_h - 26), footer, fill=theme["subtext_color"], font=FONT_FOOTER)
 
     return img
 
@@ -485,7 +625,7 @@ def draw_thumbnail_only_tile(base_img: Image.Image, row: pd.Series, x: int, y: i
 
     draw.rounded_rectangle(
         (x, y, x + TILE_W, y + THUMB_ONLY_TILE_H),
-        radius=18,
+        radius=CARD_RADIUS,
         fill=theme["card_bg"],
         outline=theme["card_border"],
         width=1,
@@ -504,11 +644,14 @@ def generate_thumbnail_only_image(thumbnail_df: pd.DataFrame, image_title: str, 
     img = Image.new("RGB", (IMAGE_W, THUMB_ONLY_IMAGE_H), theme["bg_color"])
     draw = ImageDraw.Draw(img)
 
-    draw.text((OUTER_PAD_X, 28), image_title, fill=theme["text_color"], font=FONT_URL_HEADER)
-    draw.text((OUTER_PAD_X, 68), subtitle, fill=theme["subtext_color"], font=FONT_SUB)
-    draw.line((OUTER_PAD_X, 102, IMAGE_W - OUTER_PAD_X, 102), fill=theme["card_border"], width=2)
+    draw.text((OUTER_PAD_X, THUMB_ONLY_TITLE_Y), image_title, fill=theme["text_color"], font=FONT_URL_HEADER)
+    draw.text((OUTER_PAD_X, THUMB_ONLY_SUB_Y), subtitle, fill=theme["subtext_color"], font=FONT_SUB)
+    draw.line(
+        (OUTER_PAD_X, THUMB_ONLY_RULE_Y, IMAGE_W - OUTER_PAD_X, THUMB_ONLY_RULE_Y),
+        fill=theme["card_border"], width=2,
+    )
 
-    start_y = OUTER_PAD_Y + THUMB_ONLY_HEADER_H
+    start_y = THUMB_ONLY_BODY_TOP_Y
     for idx, (_, row) in enumerate(thumbnail_df.iterrows()):
         r = idx // COLS
         c = idx % COLS
@@ -525,14 +668,14 @@ def generate_thumbnail_only_image(thumbnail_df: pd.DataFrame, image_title: str, 
 
         draw.rounded_rectangle(
             (x, y, x + TILE_W, y + THUMB_ONLY_TILE_H),
-            radius=18,
+            radius=CARD_RADIUS,
             fill=theme["bg_color"],
             outline=theme["card_border"],
             width=1,
         )
 
     footer = "Generated from manually entered YouTube URLs / Thumbnail-only mode"
-    draw.text((OUTER_PAD_X, THUMB_ONLY_IMAGE_H - 18), footer, fill=theme["subtext_color"], font=FONT_FOOTER)
+    draw.text((OUTER_PAD_X, THUMB_ONLY_IMAGE_H - 24), footer, fill=theme["subtext_color"], font=FONT_FOOTER)
 
     return img
 
@@ -646,6 +789,13 @@ if "manual_df" not in st.session_state:
 
 st.title("📺 YouTube視聴履歴 タイル画像メーカー")
 st.caption("watch-history.json から累積 Top9 を作る方法と、YouTube URL を直接入力してサムネだけの 3×3 を作る方法に対応しています。")
+
+if JP_FONT_PATH is None:
+    st.warning(
+        "日本語フォントが見つかりませんでした。生成画像の日本語が □ になります。"
+        "リポジトリの fonts/ に NotoSansJP-Regular.ttf を置くか、"
+        "packages.txt に fonts-ipafont-gothic を追加してください。"
+    )
 
 with st.sidebar:
     st.header("設定")
